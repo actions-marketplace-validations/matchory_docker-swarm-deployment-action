@@ -8,24 +8,26 @@ import {
   isComposePluginAvailable,
   mergeComposeFiles,
   normalizeStackSpecification,
-} from "./engine";
+} from "./engine.js";
+import { inlineEnvFiles } from "./env-file.js";
 import {
   containsOverrideTag,
   findOverrideTag,
   overrideTagDefinitions,
   Tagged,
 } from "./override-tags.js";
+import { selectProfiles } from "./profiles.js";
 import { reconcileSwarmCompatibility } from "./reconcile.js";
-import type { Settings } from "./settings.js";
+import { type Settings, stackSettingsKey } from "./settings.js";
 import {
   exists,
   findFirstExistingFile,
   interpolateString,
-  mapStrings,
+  warnAboutUndefinedVariables,
 } from "./utils.js";
 import { processVariable, type Variable } from "./variables.js";
 
-export const schemaVersion = "3.9";
+export const schemaVersion = "3.12";
 
 /**
  * YAML schema used to parse Compose files.
@@ -165,30 +167,101 @@ export async function resolveComposeFiles(
  * file version 3 format, and resolves all referenced variables.
  * It returns a set of normalized Compose specification objects that will be
  * usable to docker stack commands.
+ *
+ * @param composeFiles The Compose files to load, in merge order
+ * @param settings The settings to use for the deployment
+ * @param onUndefined Called with the name of each undefined variable used in
+ *   an env file
  */
 export async function loadComposeSpecs(
   composeFiles: Readonly<Array<string>>,
   settings: Readonly<Settings>,
+  onUndefined = warnAboutUndefinedVariables(),
 ) {
-  const specs = [];
+  const parsed = [];
 
   for (const filename of composeFiles) {
-    specs.push(await loadComposeSpec(filename, settings));
+    parsed.push({ filename, spec: await parseComposeFile(filename) });
   }
+
+  if (settings.profiles) {
+    selectProfiles(parsed, settings.profiles, settings.variables);
+  }
+
+  // `docker stack config` rejects files whose versions differ, so a file
+  // without one takes the version another file declares.
+  const version =
+    parsed.find(({ spec }) => spec?.version)?.spec.version ?? schemaVersion;
+  const specs = [];
+
+  for (const { filename, spec } of parsed) {
+    specs.push({
+      spec: await prepareSpec(spec, settings, version),
+      baseDir: dirname(filename),
+    });
+  }
+
+  // A file may contribute only configs, secrets, networks or volumes, as long
+  // as another file supplies the services.
+  if (!specs.some(({ spec }) => Object.keys(spec.services).length > 0)) {
+    const where =
+      composeFiles.length === 1
+        ? `Compose file "${composeFiles[0]}" has no`
+        : `None of the Compose files (${composeFiles.join(", ")}) have any`;
+
+    throw new Error(
+      `${where} services to deploy: the "services:" section is missing or ` +
+        `empty. A stack needs at least one service. Add a "services:" ` +
+        `block, or point the "compose-file" input at the correct file.`,
+    );
+  }
+
+  // Needs all files: explicit environment entries in any of them win.
+  await inlineEnvFiles(specs, settings, onUndefined);
 
   return specs;
 }
 
-async function loadComposeSpec(filename: string, settings: Settings) {
+/**
+ * Read the stack settings block of the Compose files
+ *
+ * The settings govern how the files are loaded, so the block is read from the
+ * files as written, before anything else, and its values are not interpolated.
+ * A later file's settings win over an earlier file's, as in a merge.
+ *
+ * @param composeFiles The Compose files to load, in merge order
+ * @returns The merged settings block
+ */
+export async function readStackSettings(composeFiles: Readonly<Array<string>>) {
+  const settings: Record<string, unknown> = {};
+
+  for (const filename of composeFiles) {
+    const block = (await parseComposeFile(filename))?.[stackSettingsKey];
+
+    if (block === undefined || block === null) {
+      continue;
+    }
+
+    if (typeof block !== "object" || Array.isArray(block)) {
+      throw new Error(
+        `"${stackSettingsKey}" in Compose file "${filename}" must be a ` +
+          `mapping of settings.`,
+      );
+    }
+
+    Object.assign(settings, block);
+  }
+
+  return settings;
+}
+
+async function parseComposeFile(filename: string) {
   const content = await readFile(filename, "utf8");
-  const parsedContent = load(content, {
+
+  return load(content, {
     filename,
     schema: composeSchema,
   }) as ComposeSpec;
-
-  const spec = await prepareSpec(parsedContent, settings, filename);
-
-  return { spec, baseDir: dirname(filename) };
 }
 
 /**
@@ -200,26 +273,18 @@ async function loadComposeSpec(filename: string, settings: Settings) {
 export async function prepareSpec(
   composeSpec: ComposeSpec,
   settings: Settings,
-  filename?: string,
+  version = schemaVersion,
 ) {
   if (composeSpec.name) {
     delete composeSpec.name;
   }
 
   if (!composeSpec.version) {
-    composeSpec.version = schemaVersion;
+    composeSpec.version = version;
   }
 
-  if (!composeSpec.services || Object.keys(composeSpec.services).length === 0) {
-    const where = filename ? `Compose file "${filename}"` : "The Compose file";
-
-    throw new Error(
-      `${where} has no services to deploy: its "services:" section is ` +
-        `missing or empty. A stack needs at least one service. Add a ` +
-        `"services:" block, or point the "compose-file" input at the ` +
-        `correct file.`,
-    );
-  }
+  // loadComposeSpecs checks that the files together define services.
+  composeSpec.services ??= {};
 
   if (settings.manageVariables) {
     if (composeSpec.secrets) {
@@ -317,13 +382,15 @@ function throwMergeTagError(
  * @param prepared The Compose specifications to normalize, each paired with
  *   the base directory it was loaded from
  * @param settings The settings to use for the deployment
+ * @param onUndefined Called with the name of each undefined variable used
  */
 export async function normalizeSpec(
   prepared: Array<{ spec: ComposeSpec; baseDir: string }>,
   settings: Readonly<Settings>,
+  onUndefined = warnAboutUndefinedVariables(),
 ) {
-  const spec = prepared.some((item) => containsOverrideTag(item.spec))
-    ? await mergeThenReconcile(prepared, settings)
+  const spec = prepared.some(({ spec }) => needsComposeMerge(spec))
+    ? await mergeThenReconcile(prepared, settings, onUndefined)
     : await reconcileThenMerge(prepared, settings);
 
   if (!spec?.services || Object.keys(spec.services).length === 0) {
@@ -335,6 +402,18 @@ export async function normalizeSpec(
   }
 
   return spec;
+}
+
+// Merge tags and `extends` need `docker compose config`: `docker stack config`
+// ignores the tags, and rejects `extends` as a forbidden property
+function needsComposeMerge(spec: ComposeSpec) {
+  return (
+    containsOverrideTag(spec) ||
+    Object.values(spec.services ?? {}).some(
+      (service) =>
+        typeof service === "object" && service !== null && "extends" in service,
+    )
+  );
 }
 
 // Write a spec to a uniquely-named temp file in `dir`, so the docker merge tool
@@ -353,12 +432,14 @@ async function reconcileThenMerge(
 ) {
   for (const { spec, baseDir } of prepared) {
     await reconcileSwarmCompatibility(spec, settings, baseDir);
-    assertServicesRemain(spec);
   }
+
+  // As when loading, only the files together need services left.
+  assertServicesRemain(...prepared.map(({ spec }) => spec));
 
   // Write to the working directory (not baseDir) to preserve the released
   // behavior: `docker stack config` resolves any remaining relative paths
-  // (env_file, secrets `file:`) against the generated file's location, and
+  // (secrets `file:`) against the generated file's location, and
   // reconcile has already inlined label_file with the correct baseDir above.
   const files = await Promise.all(
     prepared.map(({ spec }) => writeSpecFile(spec, ".")),
@@ -372,23 +453,25 @@ async function reconcileThenMerge(
 }
 
 // Tag path: merge with `docker compose config` (which honors the
-// !reset/!override tags and emits a tag-free spec), reconcile the merged
+// !reset/!override tags, resolves `extends`, and emits a tag-free spec),
+// reconcile the merged
 // spec for Swarm, then normalize via `docker stack config`.
 async function mergeThenReconcile(
   prepared: Array<{ spec: ComposeSpec; baseDir: string }>,
   settings: Readonly<Settings>,
+  onUndefined: (name: string) => void,
 ) {
   if (!(await isComposePluginAvailable())) {
     throw new Error(
-      'Compose file uses the "!reset"/"!override" merge tags, which ' +
-        "require the Docker Compose v2 plugin ('docker compose') on the " +
-        "runner. Install it (it ships with GitHub-hosted runners) or " +
+      'Compose file uses "extends" or the "!reset"/"!override" merge ' +
+        "tags, which require the Docker Compose v2 plugin ('docker compose') " +
+        "on the runner. Install it (it ships with GitHub-hosted runners) or " +
         "inline the override.",
     );
   }
 
   // Write each spec beside the compose file it came from so `docker compose
-  // config` resolves its relative paths (env_file, label_file) against the
+  // config` resolves its relative paths (label_file) against the
   // right directory. Unlike the non-tag path, reconcile has not run yet, so
   // label_file is still relative here and must resolve during the merge.
   const tempFiles = await Promise.all(
@@ -397,15 +480,40 @@ async function mergeThenReconcile(
 
   try {
     const merged = await mergeComposeFiles(tempFiles);
-    const mergedSpec = load(merged, {
-      filename: "docker-compose.merged.yaml",
-      json: true,
-    }) as ComposeSpec;
+
+    // Compose only casts typed fields while interpolating, so with
+    // `--no-interpolate` it emits a merge-tagged scalar such as `!override 3`
+    // as the string "3", so cast typed fields again after the merge.
+    const mergedSpec = interpolateTypedFields(
+      load(merged, {
+        filename: "docker-compose.merged.yaml",
+        json: true,
+      }) as ComposeSpec,
+      settings,
+      onUndefined,
+    );
 
     // `docker compose config` stamps a project name derived from the working
     // directory; drop it to match the tag-free path, where prepareSpec removes
     // the name from every input before merging.
+    // It also names the default network after the project, which would make
+    // every stack deployed from the same repository share one network. Drop
+    // that name, so Swarm names the network after the stack instead.
+    const network = (
+      mergedSpec.networks as Record<string, { name?: string }> | undefined
+    )?.default;
+
+    if (network?.name === `${mergedSpec.name}_default`) {
+      delete network.name;
+    }
+
     delete mergedSpec.name;
+
+    // It also drops `version`, which would leave `docker stack config` to
+    // validate against its own default schema instead of the one the inputs
+    // declare (loadComposeSpecs gives inputs without one the first declared
+    // version; if inputs declare different versions, the first file's wins).
+    mergedSpec.version = prepared[0].spec.version;
 
     await reconcileSwarmCompatibility(mergedSpec, settings);
     assertServicesRemain(mergedSpec);
@@ -422,8 +530,8 @@ async function mergeThenReconcile(
   }
 }
 
-function assertServicesRemain(spec: ComposeSpec) {
-  if (Object.keys(spec.services).length === 0) {
+function assertServicesRemain(...specs: ComposeSpec[]) {
+  if (specs.every((spec) => Object.keys(spec.services).length === 0)) {
     throw new Error(
       "All services were removed during reconciliation because they use " +
         "features Docker Swarm cannot run (e.g. provider services); " +
@@ -445,6 +553,7 @@ function assertServicesRemain(spec: ComposeSpec) {
  * @param composeSpec The Compose specification to interpolate
  * @param keyInterpolation Whether to interpolate variables in keys
  * @param variables The variables to use for interpolation
+ * @param onUndefined Called with the name of each undefined variable used
  */
 export function interpolateSpec(
   composeSpec: ComposeSpec,
@@ -452,18 +561,248 @@ export function interpolateSpec(
     keyInterpolation,
     variables,
   }: Pick<Readonly<Settings>, "variables" | "keyInterpolation">,
+  onUndefined = warnAboutUndefinedVariables(),
 ) {
-  // Interpolating keys means interpolating the serialized JSON as one string,
-  // which the per-string walk cannot express.
-  if (keyInterpolation) {
-    return JSON.parse(
-      interpolateString(JSON.stringify(composeSpec), variables),
-    ) as ComposeSpec;
+  return interpolateNode(
+    composeSpec,
+    variables,
+    onUndefined,
+    keyInterpolation,
+  ) as ComposeSpec;
+}
+
+// Interpolate a string, naming where it is in the spec if that fails
+function interpolateAt(
+  value: string,
+  path: Array<string | number>,
+  variables: Map<string, string>,
+  onUndefined: (name: string) => void,
+) {
+  try {
+    return interpolateString(value, variables, onUndefined);
+  } catch (cause) {
+    const message = cause instanceof Error ? cause.message : String(cause);
+
+    throw new Error(`${path.join(".")}: ${message}`, { cause });
+  }
+}
+
+// Interpolate string values (and keys, if enabled) one at a time, so a value
+// can never change the structure around it. The spec comes from `docker stack
+// config` output, so it holds only plain JSON values (no `Tagged` carriers).
+function interpolateNode(
+  node: unknown,
+  variables: Map<string, string>,
+  onUndefined: (name: string) => void,
+  keyInterpolation: boolean,
+  path: Array<string | number> = [],
+): unknown {
+  if (typeof node === "string") {
+    return interpolateAt(node, path, variables, onUndefined);
   }
 
-  return mapStrings(composeSpec, (value) =>
-    interpolateString(value, variables),
+  if (Array.isArray(node)) {
+    return node.map((item, index) =>
+      interpolateNode(item, variables, onUndefined, keyInterpolation, [
+        ...path,
+        index,
+      ]),
+    );
+  }
+
+  if (node === null || typeof node !== "object") {
+    return node;
+  }
+
+  const seen = new Set<string>();
+
+  // `Object.fromEntries` defines own properties, so a key that interpolates to
+  // `__proto__` stays a key instead of replacing the prototype.
+  return Object.fromEntries(
+    Object.entries(node).map(([key, value]) => {
+      const name = keyInterpolation
+        ? interpolateAt(key, [...path, key], variables, onUndefined)
+        : key;
+
+      if (seen.has(name)) {
+        throw new Error(
+          `Key interpolation produced the key "${name}" more than once in ` +
+            `${path.length ? path.join(".") : "the top level"} (from ` +
+            `"${key}"); rename the keys or variables so they are unique.`,
+        );
+      }
+
+      seen.add(name);
+
+      return [
+        name,
+        interpolateNode(value, variables, onUndefined, keyInterpolation, [
+          ...path,
+          name,
+        ]),
+      ];
+    }),
   );
+}
+
+type Cast = { type: string; cast: (value: string) => unknown };
+
+const toInt: Cast = {
+  type: "an integer",
+  cast: (value) => (/^[+-]?\d+$/.test(value) ? Number(value) : undefined),
+};
+const toFloat: Cast = {
+  type: "a number",
+  cast: (value) =>
+    /^[+-]?(\d+\.?\d*|\.\d+)(e[+-]?\d+)?$/i.test(value)
+      ? Number(value)
+      : undefined,
+};
+const toBoolean: Cast = {
+  type: "a boolean",
+  cast: (value) => {
+    const normalized = value.toLowerCase();
+
+    if (["y", "yes", "true", "on"].includes(normalized)) {
+      return true;
+    }
+
+    if (["n", "no", "false", "off"].includes(normalized)) {
+      return false;
+    }
+
+    return undefined;
+  },
+};
+
+// The fields Docker casts after interpolating them, mirrored from
+// `interpolateTypeCastMapping` in docker/cli's cli/compose/loader. `*` matches
+// any mapping key, `[]` any list item.
+const typedFields: Array<[path: string[], cast: Cast]> = [
+  [["services", "*", "configs", "[]", "mode"], toInt],
+  [["services", "*", "secrets", "[]", "mode"], toInt],
+  [["services", "*", "healthcheck", "retries"], toInt],
+  [["services", "*", "healthcheck", "disable"], toBoolean],
+  [["services", "*", "deploy", "replicas"], toInt],
+  [["services", "*", "deploy", "update_config", "parallelism"], toInt],
+  [["services", "*", "deploy", "update_config", "max_failure_ratio"], toFloat],
+  [["services", "*", "deploy", "rollback_config", "parallelism"], toInt],
+  [
+    ["services", "*", "deploy", "rollback_config", "max_failure_ratio"],
+    toFloat,
+  ],
+  [["services", "*", "deploy", "restart_policy", "max_attempts"], toInt],
+  [["services", "*", "deploy", "placement", "max_replicas_per_node"], toInt],
+  [["services", "*", "ports", "[]", "target"], toInt],
+  [["services", "*", "ports", "[]", "published"], toInt],
+  [["services", "*", "ulimits", "*"], toInt],
+  [["services", "*", "ulimits", "*", "hard"], toInt],
+  [["services", "*", "ulimits", "*", "soft"], toInt],
+  [["services", "*", "privileged"], toBoolean],
+  [["services", "*", "oom_score_adj"], toInt],
+  [["services", "*", "read_only"], toBoolean],
+  [["services", "*", "stdin_open"], toBoolean],
+  [["services", "*", "tty"], toBoolean],
+  [["services", "*", "volumes", "[]", "read_only"], toBoolean],
+  [["services", "*", "volumes", "[]", "volume", "nocopy"], toBoolean],
+  [["networks", "*", "external"], toBoolean],
+  [["networks", "*", "internal"], toBoolean],
+  [["networks", "*", "attachable"], toBoolean],
+  [["volumes", "*", "external"], toBoolean],
+  [["secrets", "*", "external"], toBoolean],
+  [["configs", "*", "external"], toBoolean],
+];
+
+function findCast(path: Array<string | number>) {
+  return typedFields.find(
+    ([pattern]) =>
+      pattern.length === path.length &&
+      pattern.every((segment, index) =>
+        segment === "[]"
+          ? typeof path[index] === "number"
+          : segment === "*"
+            ? typeof path[index] === "string"
+            : segment === path[index],
+      ),
+  )?.[1];
+}
+
+/**
+ * Interpolate and cast the fields Docker expects to be numbers or booleans
+ *
+ * `docker stack config` runs with `--skip-interpolation`, because the action
+ * interpolates by itself, so it validates the schema while a value like
+ * `replicas: ${REPLICAS:-1}` is still a string, and rejects it. Docker's own
+ * loader interpolates these fields and casts the result before validating;
+ * this does the same ahead of normalization. All other strings are left for
+ * `interpolateSpec`, which runs on the normalized spec.
+ *
+ * @param composeSpec The Compose specification to process
+ * @param variables The variables to use for interpolation
+ * @param onUndefined Called with the name of each undefined variable used
+ */
+export function interpolateTypedFields(
+  composeSpec: ComposeSpec,
+  { variables }: Pick<Readonly<Settings>, "variables">,
+  onUndefined = warnAboutUndefinedVariables(),
+) {
+  function walk(node: unknown, path: Array<string | number>): unknown {
+    if (typeof node === "string") {
+      const field = findCast(path);
+
+      if (!field) {
+        return node;
+      }
+
+      const value = field.cast(
+        interpolateAt(node, path, variables, onUndefined),
+      );
+
+      // Report the expression rather than what it resolved to, which may be
+      // a secret.
+      if (value === undefined) {
+        throw new Error(
+          `${path.join(".")} must be ${field.type}, but "${node}" does not ` +
+            "resolve to one",
+        );
+      }
+
+      return value;
+    }
+
+    // Keep `!reset`/`!override` carriers intact, so `normalizeSpec` still
+    // routes the spec through the tag-aware merge, but cast what they wrap.
+    if (node instanceof Tagged) {
+      const value =
+        node.value instanceof Map
+          ? new Map(
+              [...node.value].map(([key, item]) => [
+                key,
+                walk(item, [...path, String(key)]),
+              ]),
+            )
+          : walk(node.value, path);
+
+      return new Tagged(node.tag, node.kind, value);
+    }
+
+    if (Array.isArray(node)) {
+      return node.map((item, index) => walk(item, [...path, index]));
+    }
+
+    if (node && typeof node === "object") {
+      return Object.fromEntries(
+        Object.entries(node).map(([key, value]) => [
+          key,
+          walk(value, [...path, key]),
+        ]),
+      );
+    }
+
+    return node;
+  }
+
+  return walk(composeSpec, []) as ComposeSpec;
 }
 
 export function defineComposeSpec<T extends ComposeSpec>(spec: T) {

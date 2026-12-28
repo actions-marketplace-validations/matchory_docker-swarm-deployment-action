@@ -2,22 +2,32 @@ import { writeFile } from "node:fs/promises";
 import { env } from "node:process";
 import { DefaultArtifactClient } from "@actions/artifact";
 import * as core from "@actions/core";
-import type { ComposeSpec } from "./compose";
+import type { ComposeSpec } from "./compose.js";
 import { deploy } from "./deployment.js";
-import { parseSettings } from "./settings.js";
+import { parseSettings, type Settings } from "./settings.js";
+import { destroy } from "./teardown.js";
 import { removeFileQuietly } from "./utils.js";
 import { redactSecretValues } from "./variables.js";
 
 export async function run() {
-  const settings = parseSettings(env);
+  let settings: Settings | undefined;
   let composeSpec: ComposeSpec | undefined;
 
+  // Parsing happens inside the try: bad input is an ordinary failure, and a
+  // throw escaping `run()` would reach the runner as an uncaught exception,
+  // which prints the whole generated bundle line above the stack trace.
   try {
-    composeSpec = await deploy(settings);
+    settings = parseSettings(env);
 
-    core.setOutput("compose-spec", composeSpec);
+    if (settings.destroy) {
+      await destroy(settings);
+    } else {
+      composeSpec = await deploy(settings);
+      core.setOutput("compose-spec", composeSpec);
+      core.setOutput("version", settings.version);
+    }
+
     core.setOutput("stack-name", settings.stack);
-    core.setOutput("version", settings.version);
     core.setOutput("status", "success");
   } catch (error) {
     if (error instanceof Error) {
@@ -29,7 +39,7 @@ export async function run() {
     core.setOutput("status", "failure");
   }
 
-  if (!composeSpec) {
+  if (!composeSpec || !settings) {
     return;
   }
 

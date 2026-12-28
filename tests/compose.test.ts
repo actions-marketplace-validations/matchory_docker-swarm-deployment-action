@@ -1,4 +1,5 @@
 import * as crypto from "node:crypto";
+import * as core from "@actions/core";
 import { exec } from "@actions/exec";
 import * as yaml from "js-yaml";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -6,14 +7,17 @@ import {
   type ComposeSpec,
   defineComposeSpec,
   interpolateSpec,
+  interpolateTypedFields,
   loadComposeSpecs,
   normalizeSpec,
   prepareSpec,
+  readStackSettings,
   resolveComposeFiles,
   schemaVersion,
 } from "../src/compose.js";
-import * as engine from "../src/engine";
-import { deployStack } from "../src/engine";
+import * as engine from "../src/engine.js";
+import { deployStack } from "../src/engine.js";
+import * as envFile from "../src/env-file.js";
 import { Tagged } from "../src/override-tags.js";
 import * as reconcile from "../src/reconcile.js";
 import { defineSettings } from "../src/settings.js";
@@ -47,13 +51,17 @@ describe("Compose", () => {
 
   const settings = defineSettings({
     envVarPrefix: "DEPLOYMENT",
+    healthCheckWarnings: false,
     keyInterpolation: false,
     manageVariables: true,
     monitor: false,
     monitorInterval: 5,
     monitorTimeout: 300,
+    secretValues: new Map(),
     stack: "test-stack",
+    strictCompatibility: false,
     strictVariables: false,
+    uploadComposeSpec: false,
     variables: new Map(),
     version: "ebadf1",
   });
@@ -285,6 +293,23 @@ describe("Compose", () => {
       ).resolves.toEqual([{ spec: composeSpec, baseDir: "." }]);
     });
 
+    it("should inline env files after loading all compose files", async () => {
+      const composeSpec = defineComposeSpec({
+        services: { web: { image: "nginx", env_file: "app.env" } },
+      });
+      const onUndefined = vi.fn();
+      vi.spyOn(yaml, "load").mockReturnValue(composeSpec);
+      vi.spyOn(envFile, "inlineEnvFiles").mockResolvedValue();
+
+      await loadComposeSpecs(["docker/compose.yaml"], settings, onUndefined);
+
+      expect(envFile.inlineEnvFiles).toHaveBeenCalledExactlyOnceWith(
+        [{ spec: composeSpec, baseDir: "docker" }],
+        settings,
+        onUndefined,
+      );
+    });
+
     it("should throw an error if the compose file does not have a services section", async () => {
       vi.spyOn(utils, "exists").mockResolvedValue(true);
       vi.mocked(exec).mockResolvedValue(0);
@@ -292,7 +317,57 @@ describe("Compose", () => {
 
       await expect(
         loadComposeSpecs(["docker-compose.yaml"], settings),
-      ).rejects.toThrowError();
+      ).rejects.toThrowError(
+        'Compose file "docker-compose.yaml" has no services to deploy',
+      );
+    });
+
+    it("should accept a file without services when another file has them", async () => {
+      const servicesSpec = defineComposeSpec({
+        version: "3.8",
+        services: { web: { image: "nginx:latest" } },
+      });
+      vi.spyOn(utils, "exists").mockResolvedValue(true);
+      vi.mocked(exec).mockResolvedValue(0);
+      vi.spyOn(yaml, "load")
+        .mockReturnValueOnce(servicesSpec)
+        .mockReturnValueOnce({ version: "3.8", networks: { shared: {} } });
+
+      await expect(
+        loadComposeSpecs(["compose.yaml", "compose.networks.yaml"], settings),
+      ).resolves.toEqual([
+        { spec: servicesSpec, baseDir: "." },
+        {
+          spec: { version: "3.8", services: {}, networks: { shared: {} } },
+          baseDir: ".",
+        },
+      ]);
+    });
+
+    it("should give a file without a version the version another file declares", async () => {
+      vi.spyOn(utils, "exists").mockResolvedValue(true);
+      vi.mocked(exec).mockResolvedValue(0);
+      vi.spyOn(yaml, "load")
+        .mockReturnValueOnce({ services: { web: { image: "nginx" } } })
+        .mockReturnValueOnce({ version: "3.9", services: {} });
+
+      const specs = await loadComposeSpecs(["a.yaml", "b.yaml"], settings);
+
+      expect(specs.map(({ spec }) => spec.version)).toEqual(["3.9", "3.9"]);
+    });
+
+    it("should throw an error if none of the compose files have services", async () => {
+      vi.spyOn(utils, "exists").mockResolvedValue(true);
+      vi.mocked(exec).mockResolvedValue(0);
+      vi.spyOn(yaml, "load")
+        .mockReturnValueOnce({ version: "3.8" })
+        .mockReturnValueOnce({ version: "3.8", services: {} });
+
+      await expect(
+        loadComposeSpecs(["a.yaml", "b.yaml"], settings),
+      ).rejects.toThrowError(
+        "None of the Compose files (a.yaml, b.yaml) have any services to deploy",
+      );
     });
   });
 
@@ -356,16 +431,10 @@ describe("Compose", () => {
       });
     });
 
-    it("should throw an error if the compose file does not have a services section", async () => {
+    it("should default a missing services section to an empty one", async () => {
       await expect(
         prepareSpec({ version: "3.8" } as ComposeSpec, settings),
-      ).rejects.toThrowError();
-    });
-
-    it("should throw an error if the compose file has an empty services section", async () => {
-      await expect(
-        prepareSpec({ version: "3.8", services: {} } as ComposeSpec, settings),
-      ).rejects.toThrowError();
+      ).resolves.toEqual({ version: "3.8", services: {} });
     });
 
     it("should process secrets and configs in the compose specification", async () => {
@@ -525,6 +594,39 @@ describe("Compose", () => {
         ),
       ).rejects.toThrow(/All services were removed during reconciliation/);
     });
+
+    it("accepts a file whose services are all removed when another file has services left", async () => {
+      const outputSpec = {
+        version: "3.8",
+        services: { web: { image: "nginx:latest" } },
+      };
+      vi.spyOn(yaml, "load").mockReturnValue(outputSpec);
+      vi.mocked(exec).mockImplementationOnce(async (_0, _1, options) => {
+        options?.listeners?.stdout?.(Buffer.from("output that can be parsed"));
+
+        return 0;
+      });
+
+      await expect(
+        normalizeSpec(
+          [
+            {
+              spec: defineComposeSpec({
+                services: { web: { image: "nginx:latest" } },
+              }),
+              baseDir: ".",
+            },
+            {
+              spec: defineComposeSpec({
+                services: { ai: { provider: { type: "model-runner" } } },
+              }),
+              baseDir: ".",
+            },
+          ],
+          { ...settings, manageVariables: false, strictCompatibility: false },
+        ),
+      ).resolves.toEqual(outputSpec);
+    });
   });
 
   describe("Spec Normalization and Merging", () => {
@@ -583,6 +685,42 @@ describe("Compose", () => {
         filename: "docker-compose.yaml",
         json: true,
       });
+    });
+
+    it("should merge a spec without services into one that has them", async () => {
+      const outputSpec = {
+        version: "3.8",
+        services: { web: { image: "nginx:latest" } },
+        networks: { shared: {} },
+      };
+      vi.spyOn(crypto, "randomUUID")
+        .mockReturnValueOnce("10000000-0000-4000-0000-000000000000")
+        .mockReturnValueOnce("20000000-0000-4000-0000-000000000000");
+      vi.spyOn(yaml, "load").mockReturnValue(outputSpec);
+      vi.mocked(exec).mockImplementationOnce(async (_0, _1, options) => {
+        options?.listeners?.stdout?.(Buffer.from("output that can be parsed"));
+
+        return 0;
+      });
+
+      await expect(
+        normalizeSpec(
+          [
+            {
+              spec: {
+                version: "3.8",
+                services: { web: { image: "nginx:latest" } },
+              },
+              baseDir: ".",
+            },
+            {
+              spec: { version: "3.8", services: {}, networks: { shared: {} } },
+              baseDir: ".",
+            },
+          ],
+          settings,
+        ),
+      ).resolves.toEqual(outputSpec);
     });
 
     it("writes generated files in the working directory (non-tag path)", async () => {
@@ -657,6 +795,56 @@ describe("Compose", () => {
   describe("normalizeSpec override-tag merge", () => {
     beforeEach(() => vi.clearAllMocks());
 
+    it("restores the declared version and reports through the caller's warner", async () => {
+      vi.spyOn(engine, "isComposePluginAvailable").mockResolvedValue(true);
+      vi.spyOn(engine, "mergeComposeFiles").mockResolvedValue("");
+      // `docker compose config` drops `version` and leaves typed fields as
+      // strings when interpolation is off.
+      vi.spyOn(yaml, "load").mockReturnValue({
+        services: { web: { image: "nginx", deploy: { replicas: "${N}" } } },
+      });
+      const reconcileSpy = vi
+        .spyOn(reconcile, "reconcileSwarmCompatibility")
+        .mockResolvedValue(undefined);
+      vi.spyOn(engine, "normalizeStackSpecification").mockResolvedValue({
+        services: { web: { image: "nginx" } },
+      });
+      const onUndefined = vi.fn();
+
+      const specs = [
+        {
+          spec: {
+            version: "3.12",
+            services: {
+              web: {
+                image: "nginx",
+                ports: new Tagged("!override", "sequence", []),
+              },
+            },
+          },
+          baseDir: ".",
+        },
+      ] as unknown as Parameters<typeof normalizeSpec>[0];
+
+      await expect(normalizeSpec(specs, settings, onUndefined)).rejects.toThrow(
+        /replicas must be an integer/,
+      );
+
+      expect(onUndefined).toHaveBeenCalledWith("N");
+      expect(reconcileSpy).not.toHaveBeenCalled();
+
+      vi.mocked(yaml.load).mockReturnValue({
+        services: { web: { image: "nginx", deploy: { replicas: "2" } } },
+      });
+
+      await normalizeSpec(specs, settings, onUndefined);
+
+      expect(reconcileSpy).toHaveBeenCalledWith(
+        expect.objectContaining({ version: "3.12" }),
+        settings,
+      );
+    });
+
     it("merges via docker compose then reconciles + normalizes when tags are present", async () => {
       vi.spyOn(engine, "isComposePluginAvailable").mockResolvedValue(true);
       vi.spyOn(engine, "mergeComposeFiles").mockResolvedValue(
@@ -711,6 +899,40 @@ describe("Compose", () => {
       );
     });
 
+    it("casts typed fields the merge emitted as strings", async () => {
+      vi.spyOn(engine, "isComposePluginAvailable").mockResolvedValue(true);
+      vi.spyOn(engine, "mergeComposeFiles").mockResolvedValue("");
+      // `docker compose config --no-interpolate` emits `!override 3` as "3".
+      vi.spyOn(yaml, "load").mockReturnValue({
+        services: { web: { image: "nginx", deploy: { replicas: "3" } } },
+      });
+      const reconcileSpy = vi.spyOn(reconcile, "reconcileSwarmCompatibility");
+      vi.spyOn(engine, "normalizeStackSpecification").mockResolvedValue({
+        services: { web: { image: "nginx" } },
+      });
+
+      const specs = [
+        {
+          spec: {
+            services: {
+              web: {
+                image: "nginx",
+                deploy: { replicas: new Tagged("!override", "scalar", 3) },
+              },
+            },
+          },
+          baseDir: ".",
+        },
+      ] as unknown as Parameters<typeof normalizeSpec>[0];
+
+      await normalizeSpec(specs, settings);
+
+      expect(reconcileSpy).toHaveBeenCalledWith(
+        { services: { web: { image: "nginx", deploy: { replicas: 3 } } } },
+        settings,
+      );
+    });
+
     it("throws when tags are present but the compose plugin is missing", async () => {
       vi.spyOn(engine, "isComposePluginAvailable").mockResolvedValue(false);
       const merge = vi.spyOn(engine, "mergeComposeFiles");
@@ -744,6 +966,70 @@ describe("Compose", () => {
 
       expect(merge).not.toHaveBeenCalled();
       expect(engine.normalizeStackSpecification).toHaveBeenCalled();
+    });
+
+    // Compose names the default network after the project, which is the
+    // working directory, so stacks deployed from one repository would share it
+    it.each([
+      ["drops the network name Compose derives", "app_default", {}],
+      ["keeps a network name the files set", "shared", { name: "shared" }],
+    ])("%s", async (_, name, expected) => {
+      vi.spyOn(engine, "isComposePluginAvailable").mockResolvedValue(true);
+      vi.spyOn(engine, "mergeComposeFiles").mockResolvedValue("");
+      vi.spyOn(yaml, "load").mockReturnValue({
+        name: "app",
+        networks: { default: { name } },
+        services: { web: { image: "nginx" } },
+      });
+      const reconcileSpy = vi.spyOn(reconcile, "reconcileSwarmCompatibility");
+      vi.spyOn(engine, "normalizeStackSpecification").mockResolvedValue({
+        services: { web: { image: "nginx" } },
+      });
+
+      const specs = [
+        {
+          spec: {
+            services: {
+              web: { ports: new Tagged("!override", "sequence", []) },
+            },
+          },
+          baseDir: ".",
+        },
+      ] as unknown as Parameters<typeof normalizeSpec>[0];
+      await normalizeSpec(specs, settings);
+
+      expect(reconcileSpy).toHaveBeenCalledWith(
+        expect.objectContaining({ networks: { default: expected } }),
+        settings,
+      );
+    });
+
+    // `docker stack config` rejects `extends` as a forbidden property
+    it("merges with docker compose config when a service uses extends", async () => {
+      vi.spyOn(engine, "isComposePluginAvailable").mockResolvedValue(true);
+      const merge = vi.spyOn(engine, "mergeComposeFiles").mockResolvedValue("");
+      // The merged spec, with `extends` resolved
+      vi.spyOn(yaml, "load").mockReturnValue({
+        services: { base: { image: "nginx" }, web: { image: "nginx" } },
+      });
+      vi.spyOn(engine, "normalizeStackSpecification").mockResolvedValue({
+        services: { base: { image: "nginx" }, web: { image: "nginx" } },
+      });
+
+      const specs = [
+        {
+          spec: {
+            services: {
+              base: { image: "nginx" },
+              web: { extends: "base" },
+            },
+          },
+          baseDir: ".",
+        },
+      ] as unknown as Parameters<typeof normalizeSpec>[0];
+      await normalizeSpec(specs, settings);
+
+      expect(merge).toHaveBeenCalled();
     });
 
     it("writes the input spec beside its compose file so relative paths resolve", async () => {
@@ -903,6 +1189,243 @@ describe("Compose", () => {
         normalizeSpec(specs, { ...settings, strictCompatibility: false }),
       ).rejects.toThrow(/All services were removed during reconciliation/);
       expect(normalize).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("Typed Field Interpolation", () => {
+    const typedSettings = {
+      variables: new Map([
+        ["REPLICAS", "3"],
+        ["PORT", "8080"],
+        ["RATIO", "0.25"],
+        ["FILES", "65535"],
+        ["WORD", "many"],
+      ]),
+    };
+
+    it("should interpolate and cast integer fields", () => {
+      const spec: ComposeSpec = {
+        services: {
+          app: {
+            image: "nginx:${TAG}",
+            deploy: {
+              replicas: "${MAIN_REPLICAS:-1}",
+              update_config: { parallelism: "${REPLICAS}" },
+              restart_policy: { max_attempts: "5" },
+            },
+            ports: [{ target: "80", published: "${PORT}" }, "${PORT}:443"],
+            ulimits: { nproc: "${FILES}", nofile: { soft: "1024" } },
+          },
+        },
+      };
+
+      expect(interpolateTypedFields(spec, typedSettings)).toEqual({
+        services: {
+          app: {
+            image: "nginx:${TAG}",
+            deploy: {
+              replicas: 1,
+              update_config: { parallelism: 3 },
+              restart_policy: { max_attempts: 5 },
+            },
+            ports: [{ target: 80, published: 8080 }, "${PORT}:443"],
+            ulimits: { nproc: 65535, nofile: { soft: 1024 } },
+          },
+        },
+      });
+    });
+
+    it("should interpolate and cast float and boolean fields", () => {
+      const spec: ComposeSpec = {
+        services: {
+          app: {
+            read_only: "${READ_ONLY:-yes}",
+            deploy: { update_config: { max_failure_ratio: "${RATIO}" } },
+            volumes: [{ type: "bind", read_only: "Off" }],
+          },
+        },
+        networks: { backend: { external: "true" } },
+        secrets: { token: { external: "${EXTERNAL:-no}" } },
+      };
+
+      expect(interpolateTypedFields(spec, typedSettings)).toEqual({
+        services: {
+          app: {
+            read_only: true,
+            deploy: { update_config: { max_failure_ratio: 0.25 } },
+            volumes: [{ type: "bind", read_only: false }],
+          },
+        },
+        networks: { backend: { external: true } },
+        secrets: { token: { external: false } },
+      });
+    });
+
+    it("should leave values that are already typed untouched", () => {
+      const spec: ComposeSpec = {
+        services: { app: { deploy: { replicas: 2 }, tty: false } },
+      };
+
+      expect(interpolateTypedFields(spec, typedSettings)).toEqual(spec);
+    });
+
+    it("should name the field and expression when a value cannot be cast", () => {
+      const spec: ComposeSpec = {
+        services: { app: { deploy: { replicas: "${WORD}" } } },
+      };
+
+      expect(() => interpolateTypedFields(spec, typedSettings)).toThrow(
+        'services.app.deploy.replicas must be an integer, but "${WORD}" ' +
+          "does not resolve to one",
+      );
+    });
+
+    it("should keep merge tags and cast the typed fields they wrap", () => {
+      const spec: ComposeSpec = {
+        services: {
+          app: {
+            ports: new Tagged("!reset", "sequence", []),
+            deploy: {
+              replicas: new Tagged("!override", "scalar", "${REPLICAS}"),
+              update_config: new Tagged(
+                "!override",
+                "mapping",
+                new Map([["parallelism", "${REPLICAS}"]]),
+              ),
+            },
+          },
+        },
+      };
+
+      expect(interpolateTypedFields(spec, typedSettings)).toStrictEqual({
+        services: {
+          app: {
+            ports: new Tagged("!reset", "sequence", []),
+            deploy: {
+              replicas: new Tagged("!override", "scalar", 3),
+              update_config: new Tagged(
+                "!override",
+                "mapping",
+                new Map([["parallelism", 3]]),
+              ),
+            },
+          },
+        },
+      });
+    });
+
+    it("should name where a malformed reference in a typed field is", () => {
+      const spec: ComposeSpec = {
+        services: { app: { deploy: { replicas: "${REPLICAS" } } },
+      };
+
+      expect(() => interpolateTypedFields(spec, typedSettings)).toThrow(
+        "services.app.deploy.replicas: Invalid interpolation format " +
+          '"${REPLICAS"',
+      );
+    });
+
+    it("should reject numbers Docker does not parse as floats", () => {
+      const spec: ComposeSpec = {
+        services: {
+          app: { deploy: { update_config: { max_failure_ratio: "0x10" } } },
+        },
+      };
+
+      expect(() => interpolateTypedFields(spec, typedSettings)).toThrow(
+        "services.app.deploy.update_config.max_failure_ratio must be a number",
+      );
+    });
+
+    it("should reject booleans Docker does not accept", () => {
+      const spec: ComposeSpec = {
+        services: { app: { privileged: "1" } },
+      };
+
+      expect(() => interpolateTypedFields(spec, typedSettings)).toThrow(
+        'services.app.privileged must be a boolean, but "1" does not ' +
+          "resolve to one",
+      );
+    });
+  });
+
+  describe("Undefined Variables", () => {
+    const undefinedSettings = {
+      keyInterpolation: false,
+      variables: new Map([["TAG", "1.0"]]),
+    };
+
+    it("should warn once per undefined variable in the spec", () => {
+      const spec: ComposeSpec = {
+        services: {
+          app: {
+            image: "app:${UNSET_TAG}",
+            environment: {
+              A: "$UNSET_TAG",
+              B: "${UNSET_TAG}-${TAG}",
+              C: "${OTHER}",
+            },
+          },
+        },
+      };
+
+      expect(interpolateSpec(spec, undefinedSettings)).toEqual({
+        services: {
+          app: {
+            image: "app:",
+            environment: { A: "", B: "-1.0", C: "" },
+          },
+        },
+      });
+      expect(vi.mocked(core.warning).mock.calls).toEqual([
+        ['The "UNSET_TAG" variable is not set. Defaulting to a blank string.'],
+        ['The "OTHER" variable is not set. Defaulting to a blank string.'],
+      ]);
+    });
+
+    it("should not warn for variables with a default or alternative", () => {
+      const spec: ComposeSpec = {
+        services: {
+          app: {
+            image: "app:${VERSION:-latest}",
+            command: "${A-a} ${B:+b} ${C+c} $${D}",
+          },
+        },
+      };
+
+      interpolateSpec(spec, undefinedSettings);
+      expect(core.warning).not.toHaveBeenCalled();
+    });
+
+    it("should warn for undefined variables in keys", () => {
+      const spec: ComposeSpec = {
+        services: { "app${SUFFIX}": { image: "app" } },
+      };
+
+      interpolateSpec(spec, { ...undefinedSettings, keyInterpolation: true });
+      expect(core.warning).toHaveBeenCalledExactlyOnceWith(
+        'The "SUFFIX" variable is not set. Defaulting to a blank string.',
+      );
+    });
+
+    it("should warn once across typed field and spec interpolation", () => {
+      const onUndefined = utils.warnAboutUndefinedVariables();
+      const spec = interpolateTypedFields(
+        {
+          services: {
+            app: { image: "app:${X}", deploy: { replicas: "1${X}" } },
+          },
+        },
+        undefinedSettings,
+        onUndefined,
+      );
+
+      expect(interpolateSpec(spec, undefinedSettings, onUndefined)).toEqual({
+        services: { app: { image: "app:", deploy: { replicas: 1 } } },
+      });
+      expect(core.warning).toHaveBeenCalledExactlyOnceWith(
+        'The "X" variable is not set. Defaulting to a blank string.',
+      );
     });
   });
 
@@ -1168,6 +1691,87 @@ describe("Compose", () => {
             },
           },
         });
+      });
+
+      it("should keep multi-line values intact when keyInterpolation is true", async () => {
+        mockSettings.keyInterpolation = true;
+        mockSettings.variables.set(
+          "PEM",
+          "-----BEGIN KEY-----\nabc\tdef\n-----END KEY-----\n",
+        );
+
+        const spec: ComposeSpec = {
+          services: {
+            app: {
+              image: "nginx",
+              environment: { KEY: "${PEM}" },
+            },
+          },
+        };
+
+        const result = interpolateSpec(spec, mockSettings);
+
+        expect(result.services.app).toHaveProperty("environment", {
+          KEY: "-----BEGIN KEY-----\nabc\tdef\n-----END KEY-----\n",
+        });
+      });
+
+      it("should not let values inject keys when keyInterpolation is true", async () => {
+        mockSettings.keyInterpolation = true;
+        mockSettings.variables.set("Q", 'x","privileged":true,"y":"z');
+
+        const spec: ComposeSpec = {
+          services: {
+            app: { image: "${Q}" },
+          },
+        };
+
+        const result = interpolateSpec(spec, mockSettings);
+
+        expect(result.services.app).toEqual({
+          image: 'x","privileged":true,"y":"z',
+        });
+      });
+
+      it("should preserve arrays, nested objects, and non-string scalars when keyInterpolation is true", async () => {
+        mockSettings.keyInterpolation = true;
+
+        const spec = {
+          services: {
+            "${SERVICE_NAME}": {
+              image: "nginx:${IMAGE_TAG}",
+              ports: ["${PORT}:80", { target: 80, published: 8080 }],
+              deploy: { replicas: 2, labels: { enabled: true, gone: null } },
+            },
+          },
+        } as unknown as ComposeSpec;
+
+        const result = interpolateSpec(spec, mockSettings);
+
+        expect(result).toEqual({
+          services: {
+            "my-service": {
+              image: "nginx:v1.0.0",
+              ports: ["8080:80", { target: 80, published: 8080 }],
+              deploy: { replicas: 2, labels: { enabled: true, gone: null } },
+            },
+          },
+        });
+      });
+
+      it("should throw when interpolated keys collide", async () => {
+        mockSettings.keyInterpolation = true;
+
+        const spec: ComposeSpec = {
+          services: {
+            "my-service": { image: "nginx" },
+            "${SERVICE_NAME}": { image: "redis" },
+          },
+        };
+
+        expect(() => interpolateSpec(spec, mockSettings)).toThrow(
+          /"my-service" more than once in services/,
+        );
       });
     });
 
@@ -1519,6 +2123,67 @@ describe("Compose", () => {
           },
         });
       });
+
+      it.each([false, true])(
+        "should name where a malformed reference is with keyInterpolation %s",
+        (keyInterpolation) => {
+          const spec: ComposeSpec = {
+            services: {
+              app: { image: "nginx", environment: { BROKEN: "a ${A.b}" } },
+            },
+          };
+
+          expect(() =>
+            interpolateSpec(spec, { ...mockSettings, keyInterpolation }),
+          ).toThrow(
+            'services.app.environment.BROKEN: Invalid interpolation format "${A.b}"',
+          );
+        },
+      );
+
+      it("should name where a malformed reference in a key is", () => {
+        const spec: ComposeSpec = {
+          services: { "${NAME": { image: "nginx" } },
+        };
+
+        expect(() =>
+          interpolateSpec(spec, { ...mockSettings, keyInterpolation: true }),
+        ).toThrow('services.${NAME: Invalid interpolation format "${NAME"');
+      });
+
+      it("should interpolate keys and values separately when keyInterpolation is enabled", () => {
+        const settings = {
+          ...mockSettings,
+          keyInterpolation: true,
+          variables: new Map([
+            ["NAME", "app"],
+            ["PASSWORD", 'p"a\\ss\nword'],
+          ]),
+        };
+        const spec: ComposeSpec = {
+          services: {
+            "${NAME}": {
+              image: "nginx",
+              environment: {
+                PASSWORD: "${PASSWORD}",
+                AFTER: "}",
+              },
+            },
+          },
+        };
+
+        expect(interpolateSpec(spec, settings)).toEqual({
+          services: {
+            app: {
+              image: "nginx",
+              environment: {
+                PASSWORD: 'p"a\\ss\nword',
+                AFTER: "}",
+              },
+            },
+          },
+        });
+      });
     });
   });
 
@@ -1526,13 +2191,17 @@ describe("Compose", () => {
     const settings = defineSettings({
       composeFiles: ["docker-compose.yaml"],
       envVarPrefix: "DEPLOYMENT",
+      healthCheckWarnings: false,
       keyInterpolation: false,
       manageVariables: true,
       monitor: false,
       monitorInterval: 5,
       monitorTimeout: 300,
+      secretValues: new Map(),
       stack: "test-stack",
+      strictCompatibility: false,
       strictVariables: false,
+      uploadComposeSpec: false,
       variables: new Map([
         ["MATCHORY_DEPLOYMENT_STACK", "test-stack"],
         ["MATCHORY_DEPLOYMENT_VERSION", "ebadf1"],
@@ -1575,10 +2244,10 @@ describe("Compose", () => {
           "test-stack",
         ],
         {
-          env: {
+          env: expect.objectContaining({
             MATCHORY_DEPLOYMENT_STACK: "test-stack",
             MATCHORY_DEPLOYMENT_VERSION: "ebadf1",
-          },
+          }),
           input: Buffer.from(
             "version: '3.8'\nservices:\n  web:\n    image: nginx:latest\n",
           ),
@@ -1614,10 +2283,10 @@ describe("Compose", () => {
           "test-stack",
         ],
         {
-          env: {
+          env: expect.objectContaining({
             MATCHORY_DEPLOYMENT_STACK: "test-stack",
             MATCHORY_DEPLOYMENT_VERSION: "ebadf1",
-          },
+          }),
           input: Buffer.from(
             "version: '3.8'\nservices:\n  web:\n    image: nginx:latest\n",
           ),
@@ -1664,11 +2333,11 @@ describe("Compose", () => {
           "different-name",
         ],
         {
-          env: {
+          env: expect.objectContaining({
             MATCHORY_DEPLOYMENT_STACK: "different-name",
             MATCHORY_DEPLOYMENT_VERSION: "abcd123",
             CUSTOM_VAR: "custom_value",
-          },
+          }),
           input: Buffer.from(
             "version: '3.8'\nservices:\n  web:\n    image: nginx:latest\n",
           ),
@@ -1678,6 +2347,104 @@ describe("Compose", () => {
           },
           silent: false,
         },
+      );
+    });
+  });
+
+  describe("loadComposeSpecs with profiles", () => {
+    beforeEach(async () => {
+      const actual = await vi.importActual<typeof yaml>("js-yaml");
+      vi.mocked(yaml.load).mockImplementation(actual.load);
+    });
+
+    it("should skip inactive services before reading their env files", async () => {
+      readFile.mockImplementation(async (filename: string) => {
+        if (filename === "compose.yaml") {
+          return (
+            "services:\n" +
+            "  web:\n    image: nginx\n" +
+            "  debug:\n    image: busybox\n    profiles: [debug]\n" +
+            "    env_file: debug.env\n"
+          );
+        }
+
+        throw Object.assign(new Error(`ENOENT: ${filename}`), {
+          code: "ENOENT",
+        });
+      });
+
+      const specs = await loadComposeSpecs(
+        ["compose.yaml"],
+        defineSettings({
+          envVarPrefix: "APP",
+          healthCheckWarnings: false,
+          keyInterpolation: false,
+          manageVariables: false,
+          monitor: false,
+          monitorInterval: 5,
+          monitorTimeout: 300,
+          profiles: ["prod"],
+          secretValues: new Map(),
+          stack: "test",
+          strictCompatibility: false,
+          strictVariables: false,
+          uploadComposeSpec: false,
+          variables: new Map(),
+          version: "1.0.0",
+        }),
+      );
+
+      expect(Object.keys(specs[0].spec.services)).toEqual(["web"]);
+    });
+  });
+
+  describe("readStackSettings", () => {
+    beforeEach(async () => {
+      const actual = await vi.importActual<typeof yaml>("js-yaml");
+      vi.mocked(yaml.load).mockImplementation(actual.load);
+    });
+
+    it("should merge the settings blocks, later files winning", async () => {
+      readFile.mockImplementation(
+        async (filename: string) =>
+          ({
+            "base.yaml":
+              "x-matchory-deployment:\n  monitor: true\n  monitor-timeout: 60\n" +
+              "services:\n  web:\n    image: nginx\n",
+            "override.yaml": "x-matchory-deployment:\n  monitor-timeout: 600\n",
+            "plain.yaml": "services: {}\n",
+          })[filename],
+      );
+
+      await expect(
+        readStackSettings(["base.yaml", "override.yaml", "plain.yaml"]),
+      ).resolves.toEqual({ monitor: true, "monitor-timeout": 600 });
+    });
+
+    it("should read the block without interpolating it", async () => {
+      readFile.mockResolvedValue(
+        "x-matchory-deployment:\n  env-var-prefix: ${PREFIX}\nservices: {}\n",
+      );
+
+      await expect(readStackSettings(["compose.yaml"])).resolves.toEqual({
+        "env-var-prefix": "${PREFIX}",
+      });
+    });
+
+    it("should ignore an empty block", async () => {
+      readFile.mockResolvedValue("x-matchory-deployment:\nservices: {}\n");
+
+      await expect(readStackSettings(["compose.yaml"])).resolves.toEqual({});
+    });
+
+    it("should reject a block that is not a mapping", async () => {
+      readFile.mockResolvedValue(
+        "x-matchory-deployment: [monitor]\nservices: {}\n",
+      );
+
+      await expect(readStackSettings(["compose.yaml"])).rejects.toThrow(
+        '"x-matchory-deployment" in Compose file "compose.yaml" must be a ' +
+          "mapping of settings.",
       );
     });
   });

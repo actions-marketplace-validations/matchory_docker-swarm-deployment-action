@@ -337,47 +337,70 @@ describe("Utilities", () => {
       });
     });
 
-    describe("Strict mode", () => {
-      it("should throw error in strict mode when variable is undefined", () => {
-        const variables = new Map<string, string>();
-        expect(() => interpolateString("Hello $NAME", variables, true)).toThrow(
-          'Variable "NAME" is not defined.',
-        );
-      });
-
-      it("should not throw error in strict mode when variable is defined", () => {
+    describe("Undefined variable callback", () => {
+      it("should report each use of an undefined variable", () => {
+        const onUndefined = vi.fn();
         const variables = new Map([["NAME", "John"]]);
-        expect(interpolateString("Hello $NAME", variables, true)).toBe(
-          "Hello John",
-        );
-      });
 
-      it("should not throw error in strict mode when variable is empty", () => {
-        const variables = new Map([["NAME", ""]]);
-        expect(interpolateString("Hello $NAME", variables, true)).toBe(
-          "Hello ",
-        );
-      });
-
-      it("should not throw error in strict mode when using default values", () => {
-        const variables = new Map<string, string>();
         expect(
-          interpolateString("Hello ${NAME:-default}", variables, true),
-        ).toBe("Hello default");
+          interpolateString(
+            "$GREETING ${NAME} ${SURNAME} $GREETING",
+            variables,
+            onUndefined,
+          ),
+        ).toBe(" John  ");
+        expect(onUndefined.mock.calls).toEqual([
+          ["GREETING"],
+          ["SURNAME"],
+          ["GREETING"],
+        ]);
       });
 
-      it("should not throw error in strict mode when using alternative values", () => {
-        const variables = new Map<string, string>();
+      it("should not report defined or empty variables", () => {
+        const onUndefined = vi.fn();
+        const variables = new Map([
+          ["NAME", "John"],
+          ["EMPTY", ""],
+        ]);
+
+        interpolateString("$NAME ${EMPTY}", variables, onUndefined);
+        expect(onUndefined).not.toHaveBeenCalled();
+      });
+
+      it("should not report variables whose unset value is handled", () => {
+        const onUndefined = vi.fn();
+
         expect(
-          interpolateString("Hello ${NAME:+alternative}", variables, true),
-        ).toBe("Hello ");
+          interpolateString(
+            "${A:-a} ${B-b} ${C:+c} ${D+d}",
+            new Map(),
+            onUndefined,
+          ),
+        ).toBe("a b  ");
+        expect(onUndefined).not.toHaveBeenCalled();
       });
 
-      it("should handle multiple undefined variables in strict mode", () => {
-        const variables = new Map<string, string>();
-        expect(() =>
-          interpolateString("Hello $NAME $SURNAME", variables, true),
-        ).toThrow('Variable "NAME" is not defined.');
+      it("should report undefined variables in nested default values", () => {
+        const onUndefined = vi.fn();
+        const variables = new Map([["SET", "1"]]);
+
+        expect(
+          interpolateString(
+            "${A:-${B}} ${SET:+${C}} ${SET:-${D}}",
+            variables,
+            onUndefined,
+          ),
+        ).toBe("  1");
+        expect(onUndefined.mock.calls).toEqual([["B"], ["C"]]);
+      });
+
+      it("should not report escaped references", () => {
+        const onUndefined = vi.fn();
+
+        expect(
+          interpolateString("$$NAME $${NAME}", new Map(), onUndefined),
+        ).toBe("$NAME ${NAME}");
+        expect(onUndefined).not.toHaveBeenCalled();
       });
     });
 
@@ -392,10 +415,54 @@ describe("Utilities", () => {
         expect(interpolateString("$", variables)).toBe("$");
       });
 
-      it("should handle malformed variable syntax", () => {
+      it("should reject an unterminated reference", () => {
         const variables = new Map<string, string>();
-        expect(interpolateString("${", variables)).toBe("${");
+        expect(() => interpolateString("${", variables)).toThrow(
+          'Invalid interpolation format "${"',
+        );
       });
+
+      it.each([
+        ["${A.b}", "${A.b}"],
+        ["${}", "${}"],
+        ["${ FOO}", "${ FOO}"],
+        ["${1A}", "${1A}"],
+        ["${FOO:x}", "${FOO:x}"],
+        ["${FOO:}", "${FOO:}"],
+        ["${FOO#x}", "${FOO#x}"],
+        ["${FOO/x/y}", "${FOO/x/y}"],
+        ["${FOO:=x}", "${FOO:=x}"],
+        ["a ${FOO-x} ${A.b} c", "${A.b}"],
+        ["${FOO", "${FOO"],
+        ["${FOO:-a", "${FOO:-a"],
+      ])(
+        "should reject the malformed reference in %s, as Compose does",
+        (input, text) => {
+          expect(() => interpolateString(input, new Map())).toThrow(
+            `Invalid interpolation format "${text}". You may need to escape ` +
+              "any $ with another $.",
+          );
+        },
+      );
+
+      it.each([
+        ["a$ b", "a$ b"],
+        ["a$-b", "a$-b"],
+        ["a$", "a$"],
+        ["x$.y", "x$.y"],
+        ["$1", "$1"],
+        ["$}", "$}"],
+        ["{$FOO}", "{foo}"],
+        ["$FOO.bar", "foo.bar"],
+        ["${FOO:-a}b}", "foob}"],
+      ])(
+        "should keep a dollar sign not followed by a name in %s",
+        (input, expected) => {
+          expect(interpolateString(input, new Map([["FOO", "foo"]]))).toBe(
+            expected,
+          );
+        },
+      );
 
       it("should handle variables with special characters (should not match)", () => {
         const variables = new Map([["VAR", "value"]]);
@@ -423,72 +490,121 @@ describe("Utilities", () => {
       });
     });
 
-    describe("Recursive interpolation", () => {
-      it("should handle recursive interpolation scenarios", () => {
+    describe("Substituted values", () => {
+      it("should not interpolate variable references in values", () => {
         const variables = new Map([
           ["BASE", "Hello"],
           ["MESSAGE", "$BASE World"],
         ]);
-        expect(interpolateString("$MESSAGE", variables)).toBe("Hello World");
+        expect(interpolateString("$MESSAGE", variables)).toBe("$BASE World");
       });
 
-      it("should handle multiple levels of recursion", () => {
-        const variables = new Map([
-          ["A", "Hello"],
-          ["B", "$A World"],
-          ["C", "$B!"],
-        ]);
-        expect(interpolateString("$C", variables)).toBe("Hello World!");
-      });
-
-      it("should handle recursive interpolation with operators", () => {
+      it("should not interpolate operators in values", () => {
         const variables = new Map([
           ["BASE", "Hello"],
           ["MESSAGE", "${BASE:-Default} World"],
         ]);
-        expect(interpolateString("$MESSAGE", variables)).toBe("Hello World");
+        expect(interpolateString("$MESSAGE", variables)).toBe(
+          "${BASE:-Default} World",
+        );
       });
 
-      it("should handle recursion with undefined variables", () => {
-        const variables = new Map([["MESSAGE", "$UNDEFINED World"]]);
-        expect(interpolateString("$MESSAGE", variables)).toBe(" World");
-      });
-
-      it("should detect circular variable references", () => {
+      it("should keep self-referencing values literal", () => {
         const variables = new Map([
           ["A", "$B"],
           ["B", "$A"],
         ]);
-        expect(() => interpolateString("$A", variables)).toThrow(
-          "Circular variable reference detected: A → B → A",
-        );
+        expect(interpolateString("$A $B", variables)).toBe("$B $A");
       });
 
-      it("should detect self-referencing variables", () => {
-        const variables = new Map([["A", "$A"]]);
-        expect(() => interpolateString("$A", variables)).toThrow(
-          "Circular variable reference detected: A → A",
-        );
+      it("should keep escaped dollar signs in values intact", () => {
+        const variables = new Map([["DB_PASSWORD", "p@$$w0rd"]]);
+        expect(interpolateString("${DB_PASSWORD}", variables)).toBe("p@$$w0rd");
       });
 
-      it("should detect longer circular chains", () => {
+      it("should not treat replacement patterns in values as special", () => {
         const variables = new Map([
-          ["A", "$B"],
-          ["B", "$C"],
-          ["C", "$A"],
+          ["QUOTE", "a$'b"],
+          ["MATCH", "a$&b"],
+          ["PREFIX", "a$`b"],
         ]);
-        expect(() => interpolateString("$A", variables)).toThrow(
-          "Circular variable reference detected: A → B → C → A",
+        expect(interpolateString("x${QUOTE}y", variables)).toBe("xa$'by");
+        expect(interpolateString("x${MATCH}y", variables)).toBe("xa$&by");
+        expect(interpolateString("x${PREFIX}y", variables)).toBe("xa$`by");
+      });
+
+      it("should not interpolate a default value's substituted values", () => {
+        const variables = new Map([
+          ["BAR", "$BAZ"],
+          ["BAZ", "nope"],
+        ]);
+        expect(interpolateString("${FOO:-${BAR}}", variables)).toBe("$BAZ");
+      });
+    });
+
+    describe("Nested default values", () => {
+      it("should resolve nested defaults", () => {
+        const variables = new Map([["BAZ", "baz"]]);
+        expect(interpolateString("${FOO:-${BAR:-${BAZ}}}", variables)).toBe(
+          "baz",
         );
       });
 
-      it("should not flag non-circular chains through shared dependencies", () => {
+      it("should prefer the outermost defined variable", () => {
         const variables = new Map([
-          ["A", "$C"],
-          ["B", "$C"],
-          ["C", "value"],
+          ["FOO", "foo"],
+          ["BAZ", "baz"],
         ]);
-        expect(interpolateString("$A $B", variables)).toBe("value value");
+        expect(interpolateString("${FOO:-${BAR:-${BAZ}}}", variables)).toBe(
+          "foo",
+        );
+      });
+
+      it("should resolve nested alternative values", () => {
+        const variables = new Map([
+          ["FOO", "foo"],
+          ["BAR", "bar"],
+        ]);
+        expect(interpolateString("${FOO:+x-${BAR}-y}", variables)).toBe(
+          "x-bar-y",
+        );
+      });
+
+      it("should keep text around nested defaults", () => {
+        const variables = new Map([["BAR", "bar"]]);
+        expect(interpolateString("a ${FOO:-b $BAR c} d", variables)).toBe(
+          "a b bar c d",
+        );
+      });
+
+      it("should honor escaped dollar signs in defaults", () => {
+        const variables = new Map([["BAR", "bar"]]);
+        expect(interpolateString("${FOO:-$$BAR}", variables)).toBe("$BAR");
+      });
+
+      it("should not evaluate unused defaults", () => {
+        const variables = new Map([["FOO", "foo"]]);
+        expect(interpolateString("${FOO:-${BAR:?missing}}", variables)).toBe(
+          "foo",
+        );
+      });
+
+      it("should reject an unterminated nested default", () => {
+        const variables = new Map([["FOO", "foo"]]);
+        expect(() => interpolateString("${FOO:-${BAR}", variables)).toThrow(
+          'Invalid interpolation format "${FOO:-${BAR}"',
+        );
+      });
+
+      it("should reject a malformed reference in a used default", () => {
+        expect(() => interpolateString("${FOO-${A.b}}", new Map())).toThrow(
+          'Invalid interpolation format "${A.b}"',
+        );
+      });
+
+      it("should not reject a malformed reference in an unused default", () => {
+        const variables = new Map([["FOO", "foo"]]);
+        expect(interpolateString("${FOO-${A.b}}", variables)).toBe("foo");
       });
     });
 
@@ -575,15 +691,6 @@ describe("Utilities", () => {
         expect(() => interpolateString("${VAR:?}", variables)).toThrow(
           "Failed to resolve variable VAR: it is required but has no value. " +
             'Set it via the "variables" or "secrets" input',
-        );
-      });
-
-      it("should handle strict mode errors with clear messages", () => {
-        const variables = new Map<string, string>();
-        expect(() => interpolateString("$UNDEFINED", variables, true)).toThrow(
-          'Variable "UNDEFINED" is not defined. Set it via the "variables" ' +
-            'or "secrets" input, or in the workflow environment, or set ' +
-            '"strict-variables: false" to substitute an empty string instead.',
         );
       });
     });

@@ -112,60 +112,9 @@ export function mapStrings<T>(value: T, map: (value: string) => string): T {
   ) as T;
 }
 
-const variableRefPattern =
-  /\$(?:([a-zA-Z_][a-zA-Z0-9_]*)|\{([a-zA-Z_][a-zA-Z0-9_]*)(?:(:?[-+?]|\?)[^{}]*)?})/gi;
-
-/**
- * Extract all variable names referenced in a string.
- */
-function extractVariableRefs(value: string): string[] {
-  const refs: string[] = [];
-
-  for (const match of value.matchAll(variableRefPattern)) {
-    refs.push(match[1] || match[2]);
-  }
-
-  return refs;
-}
-
-/**
- * Detect circular references in the variable dependency graph reachable from
- * the given input string. Throws with the cycle path if one is found.
- */
-function detectCycles(str: string, variables: Map<string, string>): void {
-  const visiting = new Set<string>();
-  const visited = new Set<string>();
-
-  function visit(key: string, path: string[]): void {
-    if (visited.has(key)) return;
-
-    if (visiting.has(key)) {
-      const cycleStart = path.indexOf(key);
-      const cycle = [...path.slice(cycleStart), key].join(" → ");
-
-      throw new Error(`Circular variable reference detected: ${cycle}`);
-    }
-
-    const value = variables.get(key);
-
-    if (value === undefined) return;
-
-    visiting.add(key);
-    path.push(key);
-
-    for (const ref of extractVariableRefs(value)) {
-      visit(ref, path);
-    }
-
-    path.pop();
-    visiting.delete(key);
-    visited.add(key);
-  }
-
-  for (const ref of extractVariableRefs(str)) {
-    visit(ref, []);
-  }
-}
+// Thrown for a malformed reference, so an enclosing reference passes it on
+// instead of blaming its own variable
+class InterpolationFormatError extends Error {}
 
 /**
  * Interpolate a string with variables from a Map.
@@ -182,29 +131,25 @@ function detectCycles(str: string, variables: Map<string, string>): void {
  *   variable is required. Unlike the other operators, the trailing text is not a default value.
  * - If the variable is present, it returns the variable's value.
  *
- * Further, it supports both `${VARIABLE_NAME}` and `$VARIABLE_NAME` formats, recursive interpolation, and escaping of
- * dollar signs (e.g., `$$VARIABLE_NAME` will become `$VARIABLE_NAME`).
- * When strict mode is enabled, it will throw an error if a variable is used, has no default value, and is not defined in
- * the variable map.
+ * Further, it supports both `${VARIABLE_NAME}` and `$VARIABLE_NAME` formats, nested references in default and
+ * alternative values (e.g., `${FOO:-${BAR}}`), and escaping of dollar signs (e.g., `$$VARIABLE_NAME` will become
+ * `$VARIABLE_NAME`).
+ * Like Compose, it substitutes in a single pass: substituted values are never interpolated again, so a `$` in a
+ * variable's value is kept literally.
+ * Also like Compose, a `${` that does not start a valid reference, such as `${A.b}` or an unterminated `${FOO:-bar`,
+ * throws an error, while a `$` followed by anything other than `$`, `{` or a name is kept literally. A malformed
+ * reference in a default value only throws if the default is used.
  *
  * @param str The string to interpolate
  * @param variables A Map of variable names to their values
- * @param [strict] If true, throw an error if a variable is used but not defined in the map
+ * @param [onUndefined] Called with the name of each variable that is used without a default value and is not defined
+ *                      in the map, once per use, before it is substituted with an empty string
  */
 export function interpolateString(
   str: string,
   variables: Map<string, string>,
-  strict = false,
+  onUndefined?: (name: string) => void,
 ): string {
-  // First, replace escaped dollar signs with a placeholder to protect them
-  // during variable interpolation
-  const placeholder = "\u0000ESCAPED_DOLLAR\u0000";
-  str = str.replace(/\$\$/g, placeholder);
-
-  detectCycles(str, variables);
-
-  let match: RegExpMatchArray | null;
-
   type Operator = ":-" | ":+" | ":?" | "?" | "-" | "+";
 
   function resolveMatch(
@@ -220,7 +165,8 @@ export function interpolateString(
       (operator === "+" && value !== undefined) ||
       (operator === ":+" && value)
     ) {
-      return defaultValue ?? "";
+      // Only the default text itself is interpolated, and only when used
+      return interpolateString(defaultValue ?? "", variables, onUndefined);
     }
 
     // Alternative value substitution: If the variable is PRESENT, return
@@ -248,35 +194,86 @@ export function interpolateString(
     return value;
   }
 
-  do {
-    // Match the next variable in the string in any of the following formats:
-    //  1. `$VAR`
-    //  2. `${VAR}`
-    //  3. `${VAR:-default}`
-    //  4. `${VAR-default}`
-    //  5. `${VAR:+default}`
-    //  6. `${VAR+default}`
-    //  7. `${VAR:?default}`
-    //  8. `${VAR?default}`
-    match = str.match(
-      /\$(?:([a-zA-Z_][a-zA-Z0-9_]*)|\{([a-zA-Z_][a-zA-Z0-9_]*)(?:(:?[-+?]|\?)([^{}]*))?})/i,
-    );
+  // Match the next variable or escape at the current position in any of the
+  // following formats:
+  //  1. `$$` (an escaped dollar sign)
+  //  2. `$VAR`
+  //  3. `${VAR}`
+  //  4. `${VAR` followed by an operator: `:-`, `-`, `:+`, `+`, `:?` or `?`
+  const pattern =
+    /\$(?:(\$)|([a-zA-Z_][a-zA-Z0-9_]*)|\{([a-zA-Z_][a-zA-Z0-9_]*)(?:\}|(:?[-+?])))/y;
+  let result = "";
+  let index = 0;
 
-    // If we don't have any more matches, break out of the loop. This can happen
-    // if we have replaced all variables in the string, and the match variable
-    // was still populated with the last match.
-    if (!match) {
+  while (index < str.length) {
+    const dollar = str.indexOf("$", index);
+
+    if (dollar === -1) {
       break;
     }
 
-    const [fullMatch, key1, key2, operator, defaultValue] = match;
-    const key = key1 || key2;
+    result += str.slice(index, dollar);
+    pattern.lastIndex = dollar;
+    const match = pattern.exec(str);
+    let end = match ? pattern.lastIndex : -1;
+    let defaultValue: string | undefined;
+
+    // An operator is followed by a default value that may contain nested
+    // `${...}` references, so find its closing brace by counting them.
+    if (match?.[4]) {
+      let depth = 1;
+
+      for (; end < str.length; end++) {
+        if (str.startsWith("${", end)) {
+          depth++;
+          end++;
+        } else if (str[end] === "}" && --depth === 0) {
+          break;
+        }
+      }
+
+      defaultValue = str.slice(pattern.lastIndex, end);
+      end = depth === 0 ? end + 1 : -1;
+    }
+
+    // Compose rejects a `${` that does not start a valid reference
+    if (str[dollar + 1] === "{" && (!match || end === -1)) {
+      // An unterminated reference runs to the end of the string
+      const close = match ? -1 : str.indexOf("}", dollar);
+      const text = str.slice(dollar, close === -1 ? undefined : close + 1);
+
+      throw new InterpolationFormatError(
+        `Invalid interpolation format "${text}". You may need to escape ` +
+          "any $ with another $.",
+      );
+    }
+
+    // Not a reference: keep the dollar sign literally and move on
+    if (!match) {
+      result += "$";
+      index = dollar + 1;
+      continue;
+    }
+
+    index = end;
+
+    if (match[1]) {
+      result += "$";
+      continue;
+    }
+
+    const key = match[2] || match[3];
     const value = variables.get(key);
     let replacement: string | undefined;
 
     try {
-      replacement = resolveMatch(value, operator as Operator, defaultValue);
+      replacement = resolveMatch(value, match[4] as Operator, defaultValue);
     } catch (cause) {
+      // Raised by a nested reference, which it already names
+      if (cause instanceof InterpolationFormatError) {
+        throw cause;
+      }
+
       const message = cause instanceof Error ? cause.message : String(cause);
 
       throw new Error(`Failed to resolve variable ${key}: ${message}`, {
@@ -284,21 +281,36 @@ export function interpolateString(
       });
     }
 
-    if (strict && replacement === undefined) {
-      throw new Error(
-        `Variable "${key}" is not defined. Set it via the "variables" or ` +
-          `"secrets" input, or in the workflow environment, or set ` +
-          `"strict-variables: false" to substitute an empty string instead.`,
-      );
+    if (replacement === undefined) {
+      onUndefined?.(key);
     }
 
-    str = str.replace(fullMatch, replacement ?? "");
-  } while (match);
+    // Appended to the output and never scanned again, so values are literal
+    result += replacement ?? "";
+  }
 
-  // Finally, replace the placeholder back with single dollar signs
-  str = str.replace(new RegExp(placeholder, "g"), "$");
+  return result + str.slice(index);
+}
 
-  return str;
+/**
+ * Create a callback for `interpolateString` that warns about each undefined
+ * variable once, like Compose does, however often it is used
+ *
+ * @param [where] Where the variables are used, to name in the warning
+ */
+export function warnAboutUndefinedVariables(where?: string) {
+  const reported = new Set<string>();
+  const context = where ? ` used in ${where}` : "";
+
+  return (name: string) => {
+    if (!reported.has(name)) {
+      reported.add(name);
+      core.warning(
+        `The "${name}" variable${context} is not set. ` +
+          "Defaulting to a blank string.",
+      );
+    }
+  };
 }
 
 /**
